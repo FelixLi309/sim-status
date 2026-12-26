@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>仿真看板</title>
+<style>
+  :root { --ink:#1c2533; --sub:#5b6676; --line:#e3e8ef; --bg:#f3f6fa; --card:#fff;
+          --ok:#2e9e5b; --bad:#d64545; --run:#2f6fdf; --wait:#d5dbe4; --warn:#c77700; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.5 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif; }
+  header { background:#15233a; color:#fff; padding:12px 16px; display:flex; align-items:center; gap:10px; position:sticky; top:0; z-index:2; }
+  header h1 { font-size:18px; margin:0; font-weight:600; }
+  header .right { margin-left:auto; font-size:13px; color:#c9d5e6; display:flex; align-items:center; gap:6px; }
+  .dot { width:9px; height:9px; border-radius:50%; display:inline-block; }
+  main { max-width:720px; margin:0 auto; padding:12px 12px 32px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; margin-bottom:12px; }
+  .banner { border-radius:10px; padding:10px 12px; margin-bottom:12px; font-size:14px; }
+  .banner.warn { background:#fff4e0; border:1px solid #f0c987; color:#7a4a00; }
+  .banner.bad { background:#fdecec; border:1px solid #f1b3b3; color:#8a1f1f; }
+  h2 { font-size:17px; margin:0 0 2px; }
+  h3 { font-size:15px; margin:16px 0 8px; }
+  .sub { color:var(--sub); font-size:13px; }
+  .small { color:var(--sub); font-size:12.5px; }
+  .bar { display:flex; height:12px; border-radius:6px; overflow:hidden; background:var(--wait); margin:10px 0 6px; }
+  .bar div { height:100%; }
+  .big { font-size:26px; font-weight:700; }
+  .grid { display:grid; grid-template-columns:repeat(3, 1fr); gap:8px; margin-top:10px; }
+  .kpi { background:#f6f8fb; border-radius:8px; padding:8px 10px; }
+  .kpi .k { font-size:12.5px; color:var(--sub); }
+  .kpi .v { font-size:18px; font-weight:600; white-space:nowrap; }
+  .host { border:1px solid var(--line); border-radius:10px; padding:10px 12px; margin-bottom:8px; }
+  .host .top { display:flex; justify-content:space-between; align-items:baseline; }
+  .row { display:flex; justify-content:space-between; gap:10px; padding:8px 0; border-bottom:1px solid var(--line); font-size:14px; }
+  .row:last-child { border-bottom:0; }
+  .tag { display:inline-block; font-size:12px; padding:0 6px; border-radius:4px; background:#eef2f7; color:#44516a; margin-right:6px; }
+  .pbar { height:6px; background:#e6ebf2; border-radius:3px; overflow:hidden; margin-top:5px; }
+  .pbar b { display:block; height:100%; background:var(--run); }
+  details summary { cursor:pointer; font-weight:600; font-size:15px; margin:14px 0 6px; }
+  .red { color:var(--bad); } .green { color:var(--ok); } .blue { color:var(--run); } .orange { color:var(--warn); } .grey { color:#8a94a3; }
+  .login { max-width:360px; margin:40px auto; }
+  .login input[type=password] { width:100%; font-size:17px; padding:10px 12px; border:1px solid #c5cedb; border-radius:8px; margin:12px 0 10px; }
+  .login button { width:100%; font-size:17px; padding:10px; border:0; border-radius:8px; background:#2f6fdf; color:#fff; margin-top:12px; }
+  .login label { font-size:14px; color:var(--sub); }
+  footer { color:var(--sub); font-size:12.5px; margin-top:6px; line-height:1.7; }
+  a { color:#2f6fdf; }
+</style>
+</head>
+<body>
+<header><h1>仿真看板</h1><div class="right" id="hdr"></div></header>
+<main id="main"><div class="card">正在读取……</div></main>
+<script>
+"use strict";
+const STORE = 'simstatus.key';
+const STATE = { running:['运行中','blue'], waiting:['等待领点','green'], idle:['空闲','green'], paused:['已暂停','orange'],
+  stopping:['正在停止','orange'], stopped:['已停止','grey'], 'disk-low':['磁盘空间不足','red'], 'env-check-failed':['环境检查失败','red'] };
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const pad = n => String(n).padStart(2, '0');
+const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const toB64 = u => btoa(String.fromCharCode(...u));
+function local(iso) { if (!iso) return '—'; const t = new Date(iso); return `${pad(t.getMonth()+1)}-${pad(t.getDate())} ${pad(t.getHours())}:${pad(t.getMinutes())}`; }
+function ago(sec) { if (sec == null) return '—'; sec = Math.max(0, sec);
+  if (sec < 90) return Math.round(sec) + ' 秒前'; if (sec < 5400) return Math.round(sec/60) + ' 分钟前'; return (sec/3600).toFixed(1) + ' 小时前'; }
+function dur(sec) { if (sec == null) return '—'; if (sec < 3600) return Math.round(sec/60) + ' 分钟'; return (sec/3600).toFixed(1) + ' 小时'; }
+function mins(m) { if (m == null) return '—'; if (m < 1) return '不到 1 分钟'; m = Math.round(m); return m < 120 ? m + ' 分钟' : (m/60).toFixed(1) + ' 小时'; }
+function gb(v) { return v == null ? '—' : Number(v).toFixed(1); }
+function point(rel) {
+  const p = String(rel).split('/');
+  const mode = p[0] === 'float' ? '浮点' : (p[0].startsWith('fxp') ? '定点' : p[0]);
+  const rest = p.slice(2).map(x => {
+    const r = x.match(/^rop_(n?)(\d+)p(\d+)$/); if (r) return `ROP ${r[1] ? '−' : ''}${r[2]}.${r[3]} dBm`;
+    const s = x.match(/^s(\d+)$/); if (s) return `种子 ${s[1]}`;
+    return x; });
+  return `<span class="tag">${esc(mode)}</span>${esc(rest.join(' · '))}`;
+}
+
+// ---------- decryption (PBKDF2-SHA256 -> AES-256-CBC + HMAC-SHA256, see pages.ps1) ----------
+let ENC = null, KEY = null;
+async function deriveKey(pw, enc) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveBits']);
+  return new Uint8Array(await crypto.subtle.deriveBits({ name:'PBKDF2', hash:'SHA-256', salt:b64(enc.salt), iterations:enc.iter }, base, 512));
+}
+async function decrypt(enc, key) {
+  const iv = b64(enc.iv), ct = b64(enc.ct), all = new Uint8Array(iv.length + ct.length);
+  all.set(iv); all.set(ct, iv.length);
+  const mk = await crypto.subtle.importKey('raw', key.slice(32), { name:'HMAC', hash:'SHA-256' }, false, ['verify']);
+  if (!await crypto.subtle.verify('HMAC', mk, b64(enc.mac), all)) return null;   // wrong password (or damaged data)
+  const ak = await crypto.subtle.importKey('raw', key.slice(0, 32), 'AES-CBC', false, ['decrypt']);
+  return new TextDecoder().decode(await crypto.subtle.decrypt({ name:'AES-CBC', iv }, ak, ct));
+}
+function stored() { try { return JSON.parse(localStorage.getItem(STORE) || 'null'); } catch (e) { return null; } }
+
+async function load() {
+  let r;
+  try { r = await fetch('data.enc?t=' + Date.now(), { cache:'no-store' }); }
+  catch (e) { if (!ENC) showMsg('连不上网页数据，请检查手机网络后刷新。'); return; }
+  if (r.status === 404) { showMsg('还没有数据：电脑上还没有设置手机看板的密码，或者还没上传。'); return; }
+  if (!r.ok) { if (!ENC) showMsg('读取数据失败（' + r.status + '），请稍后刷新。'); return; }
+  ENC = await r.json();
+  if (!KEY) { const s = stored(); if (s && s.salt === ENC.salt) KEY = b64(s.key); }
+  if (!KEY) { showLogin(''); return; }
+  const txt = await decrypt(ENC, KEY);
+  if (txt == null) { KEY = null; localStorage.removeItem(STORE); showLogin('密码已经更换，请输入新密码。'); return; }
+  render(JSON.parse(txt));
+}
+function showMsg(m) { $('hdr').innerHTML = ''; $('main').innerHTML = `<div class="card">${esc(m)}</div>`; }
+function showLogin(msg) {
+  $('hdr').innerHTML = '';
+  $('main').innerHTML = `<div class="card login"><h2>请输入密码</h2>
+    <div class="small">密码只在这台手机上用来解密数据，不会发送到网上。</div>
+    <input type="password" id="pw" autocomplete="current-password" placeholder="密码">
+    <label><input type="checkbox" id="rem" checked> 在这台手机上记住密码</label>
+    <button id="go">查看</button><div id="err" class="red" style="margin-top:10px">${esc(msg)}</div></div>`;
+  $('pw').addEventListener('keydown', e => { if (e.key === 'Enter') login(); });
+  $('go').addEventListener('click', login);
+  $('pw').focus();
+}
+async function login() {
+  const pw = $('pw').value; if (!pw || !ENC) return;
+  $('err').textContent = '正在解密……';
+  const key = await deriveKey(pw, ENC);
+  const txt = await decrypt(ENC, key);
+  if (txt == null) { $('err').textContent = '密码不对，请重新输入。'; return; }
+  KEY = key;
+  if ($('rem').checked) localStorage.setItem(STORE, JSON.stringify({ salt: ENC.salt, key: toB64(key) }));
+  render(JSON.parse(txt));
+}
+function logout() { localStorage.removeItem(STORE); KEY = null; showLogin('已退出，这台手机不再记住密码。'); }
+
+// ---------- rendering ----------
+function render(D) {
+  const now = Date.now(), genAge = (now - new Date(D.gen).getTime()) / 1000, b = D.board;
+  let dot = '#3ecf7a';
+  if (D.error) dot = '#ff6b6b'; else if (genAge > 1800) dot = '#f0a020';
+  $('hdr').innerHTML = `<span class="dot" style="background:${dot}"></span>更新于 ${local(D.gen)}`;
+  let h = '';
+  if (genAge > 1800) h += `<div class="banner warn">数据已经 ${ago(genAge).replace('前', '')}没有更新（正常每 10 分钟一次）。可能电脑重启过、看板刷新程序停了，或者电脑暂时连不上 GitHub。回到电脑双击「打开仿真看板.cmd」即可恢复。</div>`;
+  if (D.error) h += `<div class="banner bad">电脑最近一次读取看板失败：${esc(D.error)}。${b ? `下面是 ${local(D.ok_time)} 的数据。` : ''}</div>`;
+  if (!b) { h += '<div class="card">电脑刚启动看板，还没有读到数据。</div>'; }
+  else {
+    if (!b.rounds.length) h += idleCard(b);
+    for (const r of b.rounds) h += roundCard(r, b, D, genAge);
+  }
+  h += `<footer>电脑约每 10 分钟上传一次，各电脑约每 5 分钟报一次心跳，所以这里的数据会晚 5–15 分钟。本页每分钟自动检查一次新数据。<br>
+    <a href="#" id="out">退出（这台手机不再记住密码）</a></footer>`;
+  $('main').innerHTML = h;
+  $('out').addEventListener('click', e => { e.preventDefault(); logout(); });
+}
+function roundCard(r, b, D, genAge) {
+  const pc = n => 100 * n / Math.max(1, r.total);
+  const elapsed = (new Date(D.ok_time) - new Date(r.created)) / 1000;
+  const finish = r.left_s == null ? null : new Date(new Date(D.ok_time).getTime() + r.left_s * 1000).toISOString();
+  let h = `<div class="card"><h2>${esc(r.round)}${r.mode === 'all' ? ' <span class="tag">全跑</span>' : ''}${r.hosts.length ? '' : ' <span class="tag">排队等待</span>'}</h2>
+    <div class="sub">代码 ${esc(r.commit)} · 已运行 ${dur(elapsed)}</div>
+    <div class="bar"><div style="width:${pc(r.ok)}%;background:var(--ok)"></div><div style="width:${pc(r.failed_n)}%;background:var(--bad)"></div>
+      <div style="width:${pc(r.running)}%;background:var(--run)"></div></div>
+    <div><span class="big">${r.done} / ${r.total}</span> <span class="sub">${Math.round(pc(r.done))} %</span></div>
+    <div class="grid">
+      <div class="kpi"><div class="k">成功</div><div class="v green">${r.ok}</div></div>
+      <div class="kpi"><div class="k">失败</div><div class="v ${r.failed_n ? 'red' : ''}">${r.failed_n}</div></div>
+      <div class="kpi"><div class="k">运行中</div><div class="v blue">${r.running}</div></div>
+      <div class="kpi"><div class="k">排队</div><div class="v">${r.queued}</div></div>
+      <div class="kpi"><div class="k">预计还要</div><div class="v">${r.left_s == null ? '—' : dur(r.left_s)}</div></div>
+      <div class="kpi"><div class="k">预计结束</div><div class="v">${finish ? local(finish).slice(6) : '—'}</div><div class="small">${finish ? local(finish).slice(0, 5) : ''}</div></div>
+    </div>`;
+  if (!r.hosts.length) h += `<p class="orange">排队等待：还没有电脑在跑这一轮。各电脑一次只跑一轮，按轮次名称的顺序；前一轮收尾后才会转到这一轮。</p>`;
+  else {
+    h += '<h3>电脑</h3>';
+    for (const x of r.hosts) {
+      // offline is judged at upload time: the data itself is up to 10 min old (that has its own banner)
+      const age = x.age_s + genAge, off = x.age_s > b.offline_s && x.state !== 'stopped';
+      let [st, cls] = STATE[x.state] || [x.state, ''];
+      if (off) { st = '可能掉线'; cls = 'red'; }
+      h += `<div class="host"><div class="top"><b>${esc(x.host)}${x.local ? ' <span class="small">（主控）</span>' : ''}</b><span class="${cls}" style="font-weight:600">${st}</span></div>
+        <div class="small">运行 ${x.running} / ${x.slots} · 已完成 ${x.total == null ? x.done : x.done + ' / ' + x.total} · CPU ${x.cpu == null ? '—' : x.cpu + '%'}</div>
+        <div class="small">可用内存 ${gb(x.free_gb)} / ${gb(x.ram_gb)} GB · <span class="${off ? 'red' : ''}">心跳 ${ago(age)}</span></div>
+        ${x.local && b.local_node === false && r.queued + r.running > 0 ? '<div class="small red">主控电脑的节点程序没有运行</div>' : ''}</div>`;
+    }
+  }
+  if (r.points.length) {
+    h += `<details><summary>正在跑的点（${r.points.length}）</summary><div class="small">按各电脑上次心跳</div>`;
+    for (const q of r.points) {
+      const p = q.pct == null ? null : Math.min(100, q.pct);
+      h += `<div class="row" style="display:block"><div>${point(q.rel)}</div>
+        <div class="small">${esc(q.host)} · ${p == null ? '刚开始' : p.toFixed(0) + ' %'} · 已跑 ${mins(q.elapsed_min)} · 约剩 ${mins(q.eta_min)}</div>
+        <div class="pbar"><b style="width:${p ?? 0}%"></b></div></div>`;
+    }
+    h += '</details>';
+  }
+  if (r.failed.length) {
+    const grp = {};
+    for (const f of r.failed) { const k = f.rel.replace(/\/s\d+$/, ''); grp[k] = (grp[k] || 0) + 1; }
+    h += `<h3 class="red">失败的点（${r.failed.length}）</h3>`;
+    for (const [k, n] of Object.entries(grp).sort((a, c) => c[1] - a[1])) h += `<div class="row"><span>${point(k)}</span><b>${n}</b></div>`;
+    h += `<details><summary class="small">逐个列出</summary>`;
+    for (const f of r.failed) h += `<div class="row"><span>${point(f.rel)}</span><span class="small">${esc(f.host)} · ${local(f.finished)}</span></div>`;
+    h += '</details>';
+  }
+  return h + '</div>';
+}
+function idleCard(b) {
+  let h = `<div class="card"><h2>当前没有运行中的轮次</h2>
+    <div class="small">主控电脑节点程序：${b.local_node ? '运行中' : (b.local_node === false ? '未运行（没有轮次时正常）' : '—')}</div>`;
+  for (const x of (b.remote || [])) {
+    const st = x.paused == null ? '—' : (x.paused ? '<span class="orange">已暂停</span>' : '<span class="green">接收任务</span>');
+    h += `<div class="row"><b>${esc(x.host)}</b><span>${st} · 并发 ${x.slots ?? '—'}</span></div>`;
+  }
+  return h + '</div>';
+}
+
+load();
+setInterval(() => { if (KEY) load(); }, 60000);
+</script>
+</body>
+</html>
